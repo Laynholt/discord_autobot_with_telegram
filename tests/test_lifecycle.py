@@ -1,142 +1,237 @@
 import asyncio
-import sys
-import unittest
 import os
+import select
 import signal
 import subprocess
-import select
+import sys
+import tempfile
+import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-import main as module
-from telegram_bot.bot import TelegramBotController
-from discord_bot.bot import DiscordBot
-from aiogram import Bot, Dispatcher
-from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
-from aiogram.types import Update, Message, Chat, User, CallbackQuery
+from aiogram import Bot
 from aiogram.methods import GetMe, GetUpdates
-from telegram_bot.bot import BotStates
+from aiogram.types import CallbackQuery, Chat, Message, Update, User
+
+import main as module
+from attachments import AttachmentStore
+from auto_mark import AutoMarkScheduler
+from config import AppConfig
+from delayed_queue import DelayedQueueService
+from telegram_bot.bot import BotStates, TelegramBotController
+from telegram_bot.callbacks import MenuCb
+
+
+def _make_controller(temp_dir: Path):
+    store = AttachmentStore(temp_dir / "attachments")
+    sender = SimpleNamespace(
+        wait_until_ready=AsyncMock(),
+        send_chat_message=AsyncMock(return_value=True),
+        send_private_message=AsyncMock(return_value=True),
+    )
+    auto_mark = AutoMarkScheduler(sender=sender.send_chat_message, settings_file=None)
+    queue = DelayedQueueService(
+        data_file=temp_dir / "delayed_messages.json",
+        attachment_store=store,
+        sender=sender,
+    )
+    bot = Bot("123456:offline-test-token")
+    original_session = bot.session
+    bot.session = AsyncMock()
+
+    async def response(bot_instance, method, **kwargs):
+        if isinstance(method, GetMe):
+            return User(id=123456, is_bot=True, first_name="test")
+        if isinstance(method, GetUpdates):
+            await asyncio.Event().wait()
+        return True
+
+    bot.session.side_effect = response
+    controller = TelegramBotController(
+        auto_mark=auto_mark,
+        delayed_queue=queue,
+        attachments=store,
+        bot_token="123456:offline-test-token",
+        owner_id=1,
+        bot=bot,
+    )
+    return controller, auto_mark, queue, original_session
 
 
 class LifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_dispatcher_back_clears_input_and_polling_stops(self):
-        controller = TelegramBotController.__new__(TelegramBotController)
-        controller.owner_id = 1
-        controller.discord_bot = DiscordBot(1, 2, settings_file=None)
-        controller.bot = Bot("123456:offline-test-token")
-        original_session = controller.bot.session
-        controller.bot.session = AsyncMock()
-        async def response(bot, method, **kwargs):
-            if isinstance(method, GetMe):
-                return User(id=123456, is_bot=True, first_name="test")
-            if isinstance(method, GetUpdates):
-                await asyncio.Event().wait()
-            return True
-        controller.bot.session.side_effect = response
-        controller.dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
-        controller._setup_handlers()
-        state = controller.dp.fsm.get_context(bot=controller.bot, chat_id=1, user_id=1)
-        await state.set_state(BotStates.waiting_message_text)
-        message = Message(message_id=1, date=datetime.now(timezone.utc), chat=Chat(id=1, type="private"),
-                          from_user=User(id=1, is_bot=False, first_name="owner"), text="menu")
-        query = CallbackQuery(id="offline", from_user=message.from_user, chat_instance="offline",
-                              message=message, data="main_menu")
-        try:
-            await controller.dp.feed_update(controller.bot, Update(update_id=1, callback_query=query))
-            self.assertIsNone(await state.get_state())
-            await controller.dp.feed_update(controller.bot, Update(update_id=2, message=message))
-            self.assertEqual(controller.discord_bot.chat_channel_message, "+")
+        with tempfile.TemporaryDirectory() as tmp:
+            controller, auto_mark, queue, original_session = _make_controller(Path(tmp))
+            state = controller.dp.fsm.get_context(
+                bot=controller.bot, chat_id=1, user_id=1
+            )
+            await state.set_state(BotStates.waiting_message_text)
+            owner = User(id=1, is_bot=False, first_name="owner")
+            message = Message(
+                message_id=1,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=1, type="private"),
+                from_user=owner,
+                text="menu",
+            )
+            query = CallbackQuery(
+                id="offline",
+                from_user=owner,
+                chat_instance="offline",
+                message=message,
+                data=MenuCb(section="main").pack(),
+            )
+            try:
+                await controller.dp.feed_update(
+                    controller.bot, Update(update_id=1, callback_query=query)
+                )
+                self.assertIsNone(await state.get_state())
+                await controller.dp.feed_update(
+                    controller.bot, Update(update_id=2, message=message)
+                )
+                self.assertEqual(auto_mark.chat_channel_message, "+")
 
-            controller.delayed_messages = {}
-            controller.delayed_tasks = {}
-            controller._polling_task = None
-            controller.save_delayed_messages = lambda: None
-            listener = asyncio.create_task(controller.start_polling())
-            for _ in range(100):
-                if controller.dp._running_lock.locked():
-                    break
-                await asyncio.sleep(.01)
-            await controller.stop()
-            await listener
-            self.assertFalse(controller.dp._running_lock.locked())
-            self.assertFalse(controller.dp._handle_update_tasks)
-        finally:
-            await controller.discord_bot.close()
-            await original_session.close()
+                listener = asyncio.create_task(controller.start_polling())
+                for _ in range(100):
+                    if controller.dp._running_lock.locked():
+                        break
+                    await asyncio.sleep(0.01)
+                await controller.stop()
+                await listener
+                self.assertFalse(controller.dp._running_lock.locked())
+                self.assertFalse(controller._active_update_tasks)
+            finally:
+                await auto_mark.stop()
+                await queue.stop()
+                await original_session.close()
+
+    async def test_owner_auth_middleware_blocks_stranger_and_anonymous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            controller, auto_mark, queue, original_session = _make_controller(Path(tmp))
+            stranger = User(id=999, is_bot=False, first_name="stranger")
+            stranger_msg = Message(
+                message_id=10,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=999, type="private"),
+                from_user=stranger,
+                text="/start",
+            )
+            anon_msg = Message(
+                message_id=11,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=1, type="channel"),
+                from_user=None,
+                text="/start",
+            )
+            try:
+                controller.bot.session.reset_mock()
+                await controller.dp.feed_update(
+                    controller.bot, Update(update_id=10, message=stranger_msg)
+                )
+                await controller.dp.feed_update(
+                    controller.bot, Update(update_id=11, message=anon_msg)
+                )
+                controller.bot.session.assert_not_awaited()
+            finally:
+                await auto_mark.stop()
+                await queue.stop()
+                await original_session.close()
 
     async def test_client_cleanup_drains_owned_tasks_and_sessions(self):
-        bot = DiscordBot(1, 2, settings_file=None)
-        bot._scheduler_task = asyncio.create_task(asyncio.Event().wait())
-        scheduler = bot._scheduler_task
-        await bot.close()
-        self.assertTrue(scheduler.done())
-        self.assertIsNone(bot._scheduler_task)
+        with tempfile.TemporaryDirectory() as tmp:
+            controller, auto_mark, queue, original_session = _make_controller(Path(tmp))
+            try:
+                auto_mark.start()
+                queue.start()
+                self.assertTrue(auto_mark.is_running)
+                self.assertTrue(queue.is_running)
 
-        controller = TelegramBotController.__new__(TelegramBotController)
-        controller.save_delayed_messages = lambda: None
-        controller.discord_bot = SimpleNamespace(on_auto_mark_failure=None)
-        controller.bot = SimpleNamespace(session=SimpleNamespace(close=AsyncMock()))
-        stopped = asyncio.Event()
-        controller._polling_task = asyncio.create_task(stopped.wait())
-        async def stop_polling():
-            stopped.set()
-        update = asyncio.create_task(asyncio.Event().wait())
-        delayed = asyncio.create_task(asyncio.Event().wait())
-        controller.dp = SimpleNamespace(stop_polling=stop_polling, _handle_update_tasks={update})
-        controller.delayed_tasks = {1: delayed}
-        await controller.stop()
-        self.assertTrue(update.done())
-        self.assertTrue(delayed.done())
-        self.assertTrue(controller._polling_task.done())
-        controller.bot.session.close.assert_awaited_once()
+                stopped = asyncio.Event()
+                controller._polling_task = asyncio.create_task(stopped.wait())
 
-    async def test_shutdown_drains_jobs_created_by_a_finishing_update(self):
-        controller = TelegramBotController.__new__(TelegramBotController)
-        controller.save_delayed_messages = lambda: None
-        controller.discord_bot = SimpleNamespace(on_auto_mark_failure=None)
-        controller.bot = SimpleNamespace(session=SimpleNamespace(close=AsyncMock()))
-        controller.delayed_tasks = {}
-        controller._polling_task = asyncio.create_task(asyncio.Event().wait())
-        async def stop_polling():
-            controller.delayed_tasks[1] = asyncio.create_task(asyncio.Event().wait())
-            controller._polling_task.cancel()
-        controller.dp = SimpleNamespace(stop_polling=stop_polling, _handle_update_tasks=set())
-        try:
-            await controller.stop()
-            self.assertFalse(controller.delayed_tasks)
-        finally:
-            for task in controller.delayed_tasks.values():
-                task.cancel()
-            await asyncio.gather(*controller.delayed_tasks.values(), return_exceptions=True)
+                async def stop_polling():
+                    stopped.set()
+
+                in_flight = asyncio.create_task(asyncio.Event().wait())
+                controller._active_update_tasks.add(in_flight)
+                controller.dp = SimpleNamespace(stop_polling=stop_polling)
+                controller.bot = SimpleNamespace(session=SimpleNamespace(close=AsyncMock()))
+
+                await controller.stop()
+                await queue.stop()
+                await auto_mark.stop()
+
+                self.assertTrue(in_flight.done())
+                self.assertTrue(controller._polling_task.done())
+                self.assertFalse(auto_mark.is_running)
+                self.assertFalse(queue.is_running)
+                controller.bot.session.close.assert_awaited_once()
+            finally:
+                await original_session.close()
 
     async def test_either_client_ending_stops_sibling(self):
         for failed in ("discord", "telegram"):
             stopped = asyncio.Event()
+
             async def failure(*args, **kwargs):
                 raise RuntimeError("client failed")
+
             async def companion(*args, **kwargs):
                 try:
                     await asyncio.Event().wait()
                 finally:
                     stopped.set()
-            bot = AsyncMock()
-            bot.is_closed = lambda: False
-            bot.start.side_effect = failure if failed == "discord" else companion
-            runner = failure if failed == "telegram" else companion
-            config = dict(DISCORD_CHAT_CHANNEL_ID="1", DISCORD_PRIVATE_CHANNEL_ID="2",
-                          DISCORD_TOKEN="fake", TELEGRAM_TOKEN="fake", YOUR_TELEGRAM_ID="1")
-            with patch.object(module, "load_env_config", return_value=config), \
-                 patch.object(module, "DiscordBot", return_value=bot), \
-                 patch.object(module, "run_telegram_bot", side_effect=runner):
+
+            discord_mock = SimpleNamespace(
+                is_connected=True,
+                start=AsyncMock(side_effect=failure if failed == "discord" else companion),
+                close=AsyncMock(),
+                send_chat_message=AsyncMock(return_value=True),
+                send_private_message=AsyncMock(return_value=True),
+                wait_until_ready=AsyncMock(),
+            )
+            telegram_mock = SimpleNamespace(
+                start_polling=AsyncMock(
+                    side_effect=failure if failed == "telegram" else companion
+                ),
+                stop=AsyncMock(),
+                notify_owner=AsyncMock(),
+                notify_delayed_result=AsyncMock(),
+            )
+            auto_mark_mock = SimpleNamespace(
+                on_failure=None, start=lambda: None, stop=AsyncMock()
+            )
+            queue_mock = SimpleNamespace(
+                on_delivery_result=None,
+                load=lambda **kw: None,
+                start=lambda: None,
+                stop=AsyncMock(),
+            )
+            config = AppConfig(
+                discord_token="fake",
+                discord_chat_channel_id=1,
+                discord_private_channel_id=2,
+                telegram_token="fake",
+                owner_telegram_id=1,
+                data_dir=Path("bot_data_unused"),
+            )
+            with patch.object(module, "load_config", return_value=config), \
+                 patch.object(module, "DiscordBot", return_value=discord_mock), \
+                 patch.object(module, "AutoMarkScheduler", return_value=auto_mark_mock), \
+                 patch.object(module, "DelayedQueueService", return_value=queue_mock), \
+                 patch.object(module, "TelegramBotController", return_value=telegram_mock):
                 main_task = asyncio.create_task(module.main())
                 try:
-                    await asyncio.wait_for(stopped.wait(), .5)
+                    await asyncio.wait_for(stopped.wait(), 0.5)
                     with self.assertRaises(RuntimeError):
                         await main_task
-                    bot.close.assert_awaited_once()
+                    discord_mock.close.assert_awaited_once()
+                    telegram_mock.stop.assert_awaited_once()
+                    queue_mock.stop.assert_awaited_once()
+                    auto_mark_mock.stop.assert_awaited_once()
                 finally:
                     main_task.cancel()
                     await asyncio.gather(main_task, return_exceptions=True)
@@ -166,17 +261,26 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 class PosixLifecycleTests(unittest.TestCase):
     def test_signals_and_ctrl_keys_stop_both_clients(self):
         import pty
+
         child = str(Path(__file__).with_name("lifecycle_child.py"))
-        for trigger in (signal.SIGINT, signal.SIGTERM, signal.SIGTSTP, signal.SIGHUP,
-                        b"\x03", b"\x1a", b"\x04"):
+        for trigger in (
+            signal.SIGINT,
+            signal.SIGTERM,
+            signal.SIGTSTP,
+            signal.SIGHUP,
+            b"\x03",
+            b"\x1a",
+            b"\x04",
+        ):
             with self.subTest(trigger=trigger):
                 pid, fd = pty.fork()
                 if pid == 0:
                     os.execv(sys.executable, [sys.executable, child])
                 output = b""
+                exited = False
                 try:
                     for _ in range(100):
-                        if select.select([fd], [], [], .1)[0]:
+                        if select.select([fd], [], [], 0.1)[0]:
                             output += os.read(fd, 65536)
                         if b"READY" in output:
                             break
@@ -185,9 +289,8 @@ class PosixLifecycleTests(unittest.TestCase):
                         os.write(fd, trigger)
                     else:
                         os.kill(pid, trigger)
-                    exited = False
                     for _ in range(100):
-                        if select.select([fd], [], [], .1)[0]:
+                        if select.select([fd], [], [], 0.1)[0]:
                             try:
                                 output += os.read(fd, 65536)
                             except OSError:
@@ -195,21 +298,32 @@ class PosixLifecycleTests(unittest.TestCase):
                         result, status = os.waitpid(pid, os.WNOHANG)
                         if result:
                             exited = True
-                            self.assertEqual(os.waitstatus_to_exitcode(status), 0, output.decode())
+                            self.assertEqual(
+                                os.waitstatus_to_exitcode(status), 0, output.decode()
+                            )
                             break
                     self.assertTrue(exited, output.decode())
-                    for marker in (b"DISCORD_STOPPED", b"TELEGRAM_STOPPED", b"DISCORD_CLOSED", b"EXITED"):
+                    for marker in (
+                        b"DISCORD_STOPPED",
+                        b"TELEGRAM_STOPPED",
+                        b"DISCORD_CLOSED",
+                        b"EXITED",
+                    ):
                         self.assertIn(marker, output)
                 finally:
-                    if not locals().get("exited", False):
+                    if not exited:
                         os.kill(pid, signal.SIGKILL)
                         os.waitpid(pid, 0)
                     os.close(fd)
 
     def test_closed_noninteractive_stdin_keeps_service_running(self):
         child = str(Path(__file__).with_name("lifecycle_child.py"))
-        process = subprocess.Popen([sys.executable, child], stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        process = subprocess.Popen(
+            [sys.executable, child],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
         try:
             output = b""
             while b"READY" not in output:

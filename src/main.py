@@ -1,15 +1,19 @@
 import asyncio
+import logging
 import os
-import sys
 import signal
+import sys
 from contextlib import contextmanager
 
-from utils import load_env_config
-from discord_bot import DiscordBot
-from telegram_bot import run_telegram_bot
+from attachments import AttachmentStore
+from auto_mark import AutoMarkScheduler
+from config import load_config
 from custom_logger import setup_logging
+from delayed_queue import DelayedQueueService
+from discord_bot import DiscordBot
+from telegram_bot import TelegramBotController
 
-_log = setup_logging()
+_log = logging.getLogger("bot.main")
 
 
 @contextmanager
@@ -42,8 +46,12 @@ def termination_handlers(stop: asyncio.Event):
                 loop.add_signal_handler(sig, request_stop, name)
                 installed.append((sig, previous, True))
             except NotImplementedError:
-                signal.signal(sig, lambda number, frame: loop.call_soon_threadsafe(
-                    request_stop, signal.Signals(number).name))
+                signal.signal(
+                    sig,
+                    lambda number, frame: loop.call_soon_threadsafe(
+                        request_stop, signal.Signals(number).name
+                    ),
+                )
                 installed.append((sig, previous, False))
         if os.name == "posix" and sys.stdin.isatty():
             fd = sys.stdin.fileno()
@@ -60,24 +68,59 @@ def termination_handlers(stop: asyncio.Event):
             signal.signal(sig, previous)
 
 
-async def main():
-    config = load_env_config()
+async def main() -> None:
+    setup_logging()
+    config = load_config()
+    setup_logging(config.log_level)
+
+    attachments = AttachmentStore(config.data_dir / "attachments")
+    auto_mark: AutoMarkScheduler | None = None
+
     discord_bot = DiscordBot(
-        chat_channel_id=int(config["DISCORD_CHAT_CHANNEL_ID"]),
-        private_channel_id=int(config["DISCORD_PRIVATE_CHANNEL_ID"]),
+        chat_channel_id=config.discord_chat_channel_id,
+        private_channel_id=config.discord_private_channel_id,
+        on_ready_callback=lambda: auto_mark.start() if auto_mark is not None else None,
     )
+    auto_mark = AutoMarkScheduler(
+        sender=discord_bot.send_chat_message,
+        settings_file=config.data_dir / "auto_mark.json",
+    )
+    delayed_queue = DelayedQueueService(
+        data_file=config.data_dir / "delayed_messages.json",
+        attachment_store=attachments,
+        sender=discord_bot,
+    )
+    delayed_queue.load(prune_orphans=True)
+
+    telegram_bot = TelegramBotController(
+        auto_mark=auto_mark,
+        delayed_queue=delayed_queue,
+        attachments=attachments,
+        bot_token=config.telegram_token,
+        owner_id=config.owner_telegram_id,
+        discord_is_connected=lambda: discord_bot.is_connected,
+    )
+
+    # Wire cross-component notifications at the composition root.
+    auto_mark.on_failure = telegram_bot.notify_owner
+    delayed_queue.on_delivery_result = telegram_bot.notify_delayed_result
+    delayed_queue.start()
+
     tasks = [
-        asyncio.create_task(discord_bot.start(config["DISCORD_TOKEN"]), name="discord_bot"),
-        asyncio.create_task(run_telegram_bot(config["TELEGRAM_TOKEN"],
-                                             config["YOUR_TELEGRAM_ID"], discord_bot),
-                            name="telegram_bot"),
+        asyncio.create_task(
+            discord_bot.start(config.discord_token), name="discord_bot"
+        ),
+        asyncio.create_task(telegram_bot.start_polling(), name="telegram_bot"),
     ]
     stop = asyncio.Event()
     stop_task = asyncio.create_task(stop.wait(), name="termination")
+
     with termination_handlers(stop):
         try:
             _log.info("Оба бота запущены. Ctrl+C / Ctrl+Z / Ctrl+D завершают процесс")
-            done, _ = await asyncio.wait([*tasks, stop_task], return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(
+                [*tasks, stop_task], return_when=asyncio.FIRST_COMPLETED
+            )
             if not stop.is_set():
                 for task in done:
                     task.result()
@@ -87,8 +130,16 @@ async def main():
                 if not task.done():
                     task.cancel()
             try:
-                await asyncio.wait_for(asyncio.gather(*tasks, stop_task, return_exceptions=True), timeout=10)
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, stop_task, return_exceptions=True),
+                    timeout=10,
+                )
             finally:
+                auto_mark.on_failure = None
+                delayed_queue.on_delivery_result = None
+                await asyncio.wait_for(telegram_bot.stop(), timeout=5)
+                await asyncio.wait_for(delayed_queue.stop(), timeout=5)
+                await asyncio.wait_for(auto_mark.stop(), timeout=5)
                 await asyncio.wait_for(discord_bot.close(), timeout=5)
             _log.info("Все боты остановлены")
 
