@@ -193,6 +193,13 @@ class TelegramFormattingTests(unittest.IsolatedAsyncioTestCase):
             any(b.callback_data == DelayedListCb(page=1).pack() for b in buttons)
         )
 
+    async def test_stale_legacy_callback_refreshes_main_menu(self):
+        text, entities, markup = await self._press("auto_mark_menu")
+        self.assertIn(("bold", "Управление Discord-ботом"), entities)
+        self.assertIn("Автоотметка", text)
+        buttons = [b.callback_data for row in markup.inline_keyboard for b in row]
+        self.assertIn(MenuCb(section="auto_mark").pack(), buttons)
+
     async def test_aiogram_request_uses_entities_without_default_parse_mode(self):
         bot = Bot(
             "123456:offline-test-token",

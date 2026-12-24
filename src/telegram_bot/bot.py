@@ -164,6 +164,7 @@ class TelegramBotController:
         self.dp.include_router(self._build_menu_router())
         self.dp.include_router(self._build_auto_mark_router())
         self.dp.include_router(self._build_delayed_router())
+        self.dp.include_router(self._build_fallback_router())
 
     # ── Menus & main screen ──────────────────────────────────────────────
 
@@ -1147,6 +1148,28 @@ class TelegramBotController:
             await state.clear()
             await self._render_attachments_screen(callback, msg_id, page=0)
             await callback.answer("✅ Изменения сохранены")
+
+        return router
+
+    def _build_fallback_router(self) -> Router:
+        router = Router(name="fallback")
+
+        @router.callback_query()
+        async def stale_callback_fallback(callback: types.CallbackQuery):
+            _log.info("Устаревшая кнопка (%s); обновляю главное меню", callback.data)
+            try:
+                await send_text(
+                    callback.message.edit_text,
+                    self._main_menu_text(),
+                    reply_markup=main_menu_keyboard(),
+                )
+            except TelegramBadRequest:
+                await send_text(
+                    callback.message.answer,
+                    self._main_menu_text(),
+                    reply_markup=main_menu_keyboard(),
+                )
+            await callback.answer("🔄 Меню обновлено")
 
         return router
 
