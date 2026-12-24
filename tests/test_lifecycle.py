@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -289,12 +290,20 @@ class PosixLifecycleTests(unittest.TestCase):
                         os.write(fd, trigger)
                     else:
                         os.kill(pid, trigger)
-                    for _ in range(100):
-                        if select.select([fd], [], [], 0.1)[0]:
+                    pty_open = True
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        if pty_open and select.select([fd], [], [], 0.05)[0]:
                             try:
-                                output += os.read(fd, 65536)
+                                chunk = os.read(fd, 65536)
+                                if chunk:
+                                    output += chunk
+                                else:
+                                    pty_open = False
                             except OSError:
-                                pass
+                                pty_open = False
+                        elif not pty_open:
+                            time.sleep(0.02)
                         result, status = os.waitpid(pid, os.WNOHANG)
                         if result:
                             exited = True
